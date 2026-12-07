@@ -52,6 +52,7 @@ static libhoth_error dbus_err_libhoth(int libhoth_err) {
 #define HOTHD_INTERFACE "xyz.openbmc_project.Control.Hoth"
 #define SEND_HOST_CMD_METHOD "SendHostCommand"
 #define SEND_PAYLOAD_METHOD "SendPayload"
+#define STAGE_PAYLOAD_METHOD "StagePayload"
 #define GET_SEND_PAYLOAD_STATUS_METHOD "GetSendPayloadStatus"
 #define FW_UPDATE_STATUS_NONE \
   "xyz.openbmc_project.Control.Hoth.FirmwareUpdateStatus.None"
@@ -497,6 +498,13 @@ static libhoth_error dbus_send_payload_fd(struct libhoth_device* dev, int fd,
                                   timeout_sec);
 }
 
+static libhoth_error dbus_stage_payload_fd(struct libhoth_device* dev, int fd,
+                                           size_t image_size,
+                                           uint32_t timeout_sec) {
+  return dbus_transfer_payload_fd(dev, STAGE_PAYLOAD_METHOD, fd, image_size,
+                                  timeout_sec ? timeout_sec : 1200);
+}
+
 char* with_hoth_id(const char* base, char delimiter, const char* hoth_id) {
   size_t base_len = strlen(base);
   size_t hoth_id_len = strlen(hoth_id);
@@ -578,6 +586,7 @@ libhoth_error libhoth_dbus_open(
   dev->release = release;
   dev->reconnect = reconnect;
   dev->send_payload_fd = dbus_send_payload_fd;
+  dev->stage_payload_fd = dbus_stage_payload_fd;
   dev->user_ctx = dbus_dev;
 
   *out = dev;

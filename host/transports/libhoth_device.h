@@ -47,6 +47,12 @@ struct libhoth_device {
   libhoth_error (*send_payload_fd)(struct libhoth_device* dev, int fd,
                                    size_t image_size, uint32_t timeout_sec);
 
+  // Optional transport-accelerated single-call payload stage (erase + write)
+  // from an open read-only file descriptor (e.g. hothd's D-Bus StagePayload
+  // over /proc/<pid>/fd/<fd>). NULL when unavailable.
+  libhoth_error (*stage_payload_fd)(struct libhoth_device* dev, int fd,
+                                    size_t image_size, uint32_t timeout_sec);
+
   void* user_ctx;
 };
 
