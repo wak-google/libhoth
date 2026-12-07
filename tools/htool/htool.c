@@ -1324,7 +1324,8 @@ static const struct htool_cmd CMDS[] = {
                 {HTOOL_FLAG_VALUE, 'e', "erase_mode", "static",
                  .desc = "Erase mode: static, full, or skip."},
                 {HTOOL_FLAG_VALUE, 'w', "write_mode", "auto",
-                 .desc = "Write strategy: auto, send-payload, or blind."},
+                 .desc = "Write strategy: auto, stage-payload, send-payload, "
+                         "or blind."},
                 {HTOOL_FLAG_VALUE, 'v', "verify", "auto",
                  .desc = "Post-write verify: auto, descriptor, full, or none."},
                 {HTOOL_FLAG_VALUE, .name = "erase_chunk_size",

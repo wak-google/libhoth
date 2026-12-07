@@ -965,86 +965,33 @@ libhoth_error libhoth_payload_update_stage_fd(
   }
 
   uint64_t t_total = monotonic_ms();
-  uint64_t t_plan = t_total;
 
-  // Determine target ranges to erase/write.
-  struct libhoth_payload_range ranges[PAYLOAD_INFO_ALL_MAX_REGIONS];
-  size_t num_ranges = 0;
-
-  if (opts.erase_mode == LIBHOTH_PAYLOAD_ERASE_STATIC && !opts.binary_file) {
-    bool fallback_full = false;
-    libhoth_error err = plan_static_ranges_guarded(
-        dev, fd, image_size, ranges, PAYLOAD_INFO_ALL_MAX_REGIONS, &num_ranges,
-        stats, &fallback_full);
-    if (err != HOTH_SUCCESS) {
-      stats->plan_ms = monotonic_ms() - t_plan;
-      stats->total_ms = monotonic_ms() - t_total;
-      return err;
-    }
-    if (fallback_full) {
-      stats->used_full_erase_fallback = 1;
-      ranges[0].offset = 0;
-      ranges[0].len = (uint32_t)image_size;
-      num_ranges = 1;
-    }
-  } else {
-    if (!opts.binary_file) {
-      struct payload_info_all info_all;
-      if (!libhoth_payload_info_all_fd(fd, image_size, &info_all)) {
-        fprintf(stderr, "Not a valid Titan image.\n");
-        stats->plan_ms = monotonic_ms() - t_plan;
-        stats->total_ms = monotonic_ms() - t_total;
-        return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_LIBHOTH,
-                                     LIBHOTH_ERR_BAD_IMAGE);
-      }
-    }
-    ranges[0].offset = 0;
-    ranges[0].len = (uint32_t)image_size;
-    num_ranges = 1;
-  }
-  stats->plan_ms = monotonic_ms() - t_plan;
-
-  if (opts.erase_mode != LIBHOTH_PAYLOAD_ERASE_SKIP) {
-    for (size_t i = 0; i < num_ranges; ++i) {
-      uint32_t erase_len = ranges[i].len;
-      if (opts.binary_file && (erase_len % kSectorErase) != 0) {
-        uint32_t pad =
-            (uint32_t)kSectorErase - (erase_len % (uint32_t)kSectorErase);
-        if (erase_len > UINT32_MAX - pad) {
-          stats->total_ms = monotonic_ms() - t_total;
-          return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC,
-                                       HOTH_HOST_SPACE_LIBHOTH,
-                                       LIBHOTH_ERR_INVALID_PARAMETER);
-        }
-        erase_len += pad;
-      }
-      libhoth_error err = erase_range_counted(dev, ranges[i].offset, erase_len,
-                                              erase_chunk, stats);
-      if (err != HOTH_SUCCESS) {
-        stats->total_ms = monotonic_ms() - t_total;
-        return err;
-      }
-    }
+  if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_STAGE_PAYLOAD &&
+      (opts.binary_file || opts.erase_mode != LIBHOTH_PAYLOAD_ERASE_STATIC)) {
+    stats->total_ms = monotonic_ms() - t_total;
+    return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_LIBHOTH,
+                                 LIBHOTH_ERR_INVALID_PARAMETER);
   }
 
-  bool wrote_via_fast_path = false;
-  if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_SEND_PAYLOAD ||
-      opts.write_mode == LIBHOTH_PAYLOAD_WRITE_AUTO) {
-    if (dev->send_payload_fd != NULL) {
-      uint64_t tw0 = monotonic_ms();
+  // Prefer single-call transport staging (e.g. hothd StagePayload) when
+  // available in static+auto or explicit stage-payload mode.
+  bool staged_via_fast_path = false;
+  if (!opts.binary_file && opts.erase_mode == LIBHOTH_PAYLOAD_ERASE_STATIC &&
+      (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_AUTO ||
+       opts.write_mode == LIBHOTH_PAYLOAD_WRITE_STAGE_PAYLOAD)) {
+    if (dev->stage_payload_fd != NULL) {
+      uint64_t ts0 = monotonic_ms();
       libhoth_error sp_err =
-          dev->send_payload_fd(dev, fd, image_size, /*timeout_sec=*/900);
+          dev->stage_payload_fd(dev, fd, image_size, /*timeout_sec=*/1200);
       if (sp_err == HOTH_SUCCESS) {
-        stats->write_ms += monotonic_ms() - tw0;
-        stats->used_send_payload_fast_path = 1;
+        stats->write_ms += monotonic_ms() - ts0;
+        stats->used_stage_payload_fast_path = 1;
         stats->write_rpcs = 1;
-        wrote_via_fast_path = true;
-      } else if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_SEND_PAYLOAD) {
+        staged_via_fast_path = true;
+      } else if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_STAGE_PAYLOAD) {
         stats->total_ms = monotonic_ms() - t_total;
         return sp_err;
       } else {
-        // Only fall back to chunked writes if SendPayload could not start
-        // (no flash writes occurred); abort if it errored mid-transfer.
         const libhoth_error err_notsup = LIBHOTH_ERR_CONSTRUCT(
             HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_POSIX, ENOTSUP);
         const libhoth_error err_acces = LIBHOTH_ERR_CONSTRUCT(
@@ -1054,38 +1001,140 @@ libhoth_error libhoth_payload_update_stage_fd(
           return sp_err;
         }
         fprintf(stderr,
-                "Transport send_payload_fd unavailable; falling back to "
-                "chunked PAYLOAD_UPDATE_CONTINUE.\n");
+                "Transport stage_payload_fd unavailable; falling back to "
+                "client-orchestrated staging.\n");
       }
-    } else if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_SEND_PAYLOAD) {
+    } else if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_STAGE_PAYLOAD) {
       stats->total_ms = monotonic_ms() - t_total;
       return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_POSIX,
                                    ENOTSUP);
     }
   }
 
-  if (!wrote_via_fast_path) {
-    uint8_t buf[65536];
-    for (size_t i = 0; i < num_ranges; ++i) {
-      uint32_t done = 0;
-      while (done < ranges[i].len) {
-        uint32_t chunk = ranges[i].len - done;
-        if (chunk > sizeof(buf)) {
-          chunk = sizeof(buf);
-        }
-        if (!pread_full(fd, buf, chunk, ranges[i].offset + done)) {
+  if (!staged_via_fast_path) {
+    uint64_t t_plan = monotonic_ms();
+
+    // Determine target ranges to erase/write.
+    struct libhoth_payload_range ranges[PAYLOAD_INFO_ALL_MAX_REGIONS];
+    size_t num_ranges = 0;
+
+    if (opts.erase_mode == LIBHOTH_PAYLOAD_ERASE_STATIC && !opts.binary_file) {
+      bool fallback_full = false;
+      libhoth_error err = plan_static_ranges_guarded(
+          dev, fd, image_size, ranges, PAYLOAD_INFO_ALL_MAX_REGIONS,
+          &num_ranges, stats, &fallback_full);
+      if (err != HOTH_SUCCESS) {
+        stats->plan_ms = monotonic_ms() - t_plan;
+        stats->total_ms = monotonic_ms() - t_total;
+        return err;
+      }
+      if (fallback_full) {
+        stats->used_full_erase_fallback = 1;
+        ranges[0].offset = 0;
+        ranges[0].len = (uint32_t)image_size;
+        num_ranges = 1;
+      }
+    } else {
+      if (!opts.binary_file) {
+        struct payload_info_all info_all;
+        if (!libhoth_payload_info_all_fd(fd, image_size, &info_all)) {
+          fprintf(stderr, "Not a valid Titan image.\n");
+          stats->plan_ms = monotonic_ms() - t_plan;
           stats->total_ms = monotonic_ms() - t_total;
-          return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_POSIX,
-                                       errno ? errno : EIO);
+          return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC,
+                                       HOTH_HOST_SPACE_LIBHOTH,
+                                       LIBHOTH_ERR_BAD_IMAGE);
         }
-        libhoth_error err =
-            write_buffer_spans(dev, ranges[i].offset + done, buf, chunk,
-                               write_chunk, write_align, stats);
+      }
+      ranges[0].offset = 0;
+      ranges[0].len = (uint32_t)image_size;
+      num_ranges = 1;
+    }
+    stats->plan_ms = monotonic_ms() - t_plan;
+
+    if (opts.erase_mode != LIBHOTH_PAYLOAD_ERASE_SKIP) {
+      for (size_t i = 0; i < num_ranges; ++i) {
+        uint32_t erase_len = ranges[i].len;
+        if (opts.binary_file && (erase_len % kSectorErase) != 0) {
+          uint32_t pad =
+              (uint32_t)kSectorErase - (erase_len % (uint32_t)kSectorErase);
+          if (erase_len > UINT32_MAX - pad) {
+            stats->total_ms = monotonic_ms() - t_total;
+            return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC,
+                                         HOTH_HOST_SPACE_LIBHOTH,
+                                         LIBHOTH_ERR_INVALID_PARAMETER);
+          }
+          erase_len += pad;
+        }
+        libhoth_error err = erase_range_counted(dev, ranges[i].offset,
+                                                erase_len, erase_chunk, stats);
         if (err != HOTH_SUCCESS) {
           stats->total_ms = monotonic_ms() - t_total;
           return err;
         }
-        done += chunk;
+      }
+    }
+
+    bool wrote_via_fast_path = false;
+    if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_SEND_PAYLOAD ||
+        opts.write_mode == LIBHOTH_PAYLOAD_WRITE_AUTO) {
+      if (dev->send_payload_fd != NULL) {
+        uint64_t tw0 = monotonic_ms();
+        libhoth_error sp_err =
+            dev->send_payload_fd(dev, fd, image_size, /*timeout_sec=*/900);
+        if (sp_err == HOTH_SUCCESS) {
+          stats->write_ms += monotonic_ms() - tw0;
+          stats->used_send_payload_fast_path = 1;
+          stats->write_rpcs = 1;
+          wrote_via_fast_path = true;
+        } else if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_SEND_PAYLOAD) {
+          stats->total_ms = monotonic_ms() - t_total;
+          return sp_err;
+        } else {
+          // Only fall back to chunked writes if SendPayload could not start
+          // (no flash writes occurred); abort if it errored mid-transfer.
+          const libhoth_error err_notsup = LIBHOTH_ERR_CONSTRUCT(
+              HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_POSIX, ENOTSUP);
+          const libhoth_error err_acces = LIBHOTH_ERR_CONSTRUCT(
+              HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_POSIX, EACCES);
+          if (sp_err != err_notsup && sp_err != err_acces) {
+            stats->total_ms = monotonic_ms() - t_total;
+            return sp_err;
+          }
+          fprintf(stderr,
+                  "Transport send_payload_fd unavailable; falling back to "
+                  "chunked PAYLOAD_UPDATE_CONTINUE.\n");
+        }
+      } else if (opts.write_mode == LIBHOTH_PAYLOAD_WRITE_SEND_PAYLOAD) {
+        stats->total_ms = monotonic_ms() - t_total;
+        return LIBHOTH_ERR_CONSTRUCT(HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_POSIX,
+                                     ENOTSUP);
+      }
+    }
+
+    if (!wrote_via_fast_path) {
+      uint8_t buf[65536];
+      for (size_t i = 0; i < num_ranges; ++i) {
+        uint32_t done = 0;
+        while (done < ranges[i].len) {
+          uint32_t chunk = ranges[i].len - done;
+          if (chunk > sizeof(buf)) {
+            chunk = sizeof(buf);
+          }
+          if (!pread_full(fd, buf, chunk, ranges[i].offset + done)) {
+            stats->total_ms = monotonic_ms() - t_total;
+            return LIBHOTH_ERR_CONSTRUCT(
+                HOTH_CTX_CMD_EXEC, HOTH_HOST_SPACE_POSIX, errno ? errno : EIO);
+          }
+          libhoth_error err =
+              write_buffer_spans(dev, ranges[i].offset + done, buf, chunk,
+                                 write_chunk, write_align, stats);
+          if (err != HOTH_SUCCESS) {
+            stats->total_ms = monotonic_ms() - t_total;
+            return err;
+          }
+          done += chunk;
+        }
       }
     }
   }

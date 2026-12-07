@@ -197,6 +197,7 @@ enum libhoth_payload_write_mode {
   LIBHOTH_PAYLOAD_WRITE_BLIND = 0,
   LIBHOTH_PAYLOAD_WRITE_SEND_PAYLOAD = 1,
   LIBHOTH_PAYLOAD_WRITE_AUTO = 2,
+  LIBHOTH_PAYLOAD_WRITE_STAGE_PAYLOAD = 3,
 };
 
 enum libhoth_payload_verify_mode {
@@ -228,6 +229,7 @@ struct libhoth_payload_stage_stats {
   uint32_t erase_sectors_4k;
   uint32_t used_full_erase_fallback;
   uint32_t used_send_payload_fast_path;
+  uint32_t used_stage_payload_fast_path;
   uint64_t plan_ms;
   uint64_t erase_ms;
   uint64_t write_ms;
